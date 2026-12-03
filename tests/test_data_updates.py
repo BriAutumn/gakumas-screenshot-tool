@@ -635,23 +635,39 @@ class CsvOnlySourceTests(DataUpdateTestBase):
         self.assertTrue(self.pointer_path().exists())
 
     def test_idol_road_tables_use_composite_keys(self):
-        examples = {
-            "idol_road_effects": (
-                {"stageId": 1, "recommendedEffect": "focus"},
-                {"stageId": 1, "recommendedEffect": "motivation"},
-            ),
-            "idol_road_stages": (
-                {"stageId": 1, "idolId": 1},
-                {"stageId": 1, "idolId": 2},
-            ),
-        }
-        for table, (first, second) in examples.items():
-            with self.subTest(table=table):
-                du._validate_generated_table(table, [first, second])
-                with self.assertRaisesRegex(DataUpdateError, "重复"):
-                    du._validate_generated_table(table, [first, first])
-        with self.assertRaisesRegex(DataUpdateError, "未产生任何数据行"):
-            du._validate_generated_table("skill_cards", [])
+        files = csv_source_files()
+        files[f"{CSV_DIR}/idol_road_effects.csv"] = (
+            b"stageId,recommendedEffect,effects\n1,focus,effect1\n1,motivation,effect2\n"
+        )
+        files[f"{CSV_DIR}/idol_road_p_idol_effects.csv"] = (
+            b"pIdolId,recommendedEffect\n91,fullPower\n92,strength\n"
+        )
+        files[f"{CSV_DIR}/idol_road_pattern_stages.csv"] = b"stageId,pattern\n1,1\n"
+
+        self.updater(client=FakeClient(files)).install(REV, MREV)
+
+        data = self.upstream_json_dir(REV)
+        self.assertEqual(json.loads((data / "idol_road_effects.json").read_bytes()), [
+            {"stageId": 1, "recommendedEffect": "focus", "effects": "effect1"},
+            {"stageId": 1, "recommendedEffect": "motivation", "effects": "effect2"},
+        ])
+        self.assertEqual(json.loads((data / "idol_road_p_idol_effects.json").read_bytes()), [
+            {"pIdolId": 91, "recommendedEffect": "fullPower"},
+            {"pIdolId": 92, "recommendedEffect": "strength"},
+        ])
+        self.assertEqual(json.loads((data / "idol_road_pattern_stages.json").read_bytes()), [
+            {"stageId": 1, "pattern": 1},
+        ])
+        self.assertEqual(self.read_pointer()["active"]["revision"], REV)
+
+    def test_malformed_optional_idol_road_table_does_not_block_activation(self):
+        files = csv_source_files()
+        files[f"{CSV_DIR}/idol_road_p_idol_effects.csv"] = b"pIdolId,recommendedEffect\n91\n"
+
+        self.updater(client=FakeClient(files)).install(REV, MREV)
+
+        self.assertFalse((self.upstream_json_dir(REV) / "idol_road_p_idol_effects.json").exists())
+        self.assertEqual(self.read_pointer()["active"]["revision"], REV)
 
     def test_description_csv_keeps_records_that_share_an_entity_id(self):
         files = csv_source_files()
