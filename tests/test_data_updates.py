@@ -309,7 +309,8 @@ class DataUpdateTestBase(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def _fake_build(self, source, cache, output, catalog_root=None, sim_data=None, *, game_master=None):
+    def _fake_build(self, source, cache, output, catalog_root=None, sim_data=None, *, game_master=None,
+                    reference_root=None):
         if game_master is None:
             self.builder_sources.append(Path(source))
         else:
@@ -538,13 +539,14 @@ class InstallSourceTests(DataUpdateTestBase):
 
 
 class GameMasterSyncTests(DataUpdateTestBase):
-    def publish_snapshot(self, value):
+    def publish_snapshot(self, value, overrides=None):
         root = self.home / "native-export" / "game-master"
         tables = {}
+        overrides = overrides or {}
         for name in GAME_MASTER_TABLES:
             row = {"id": "native", "upgradeCount": 0, "customizeCount": 1, "type": "label",
                    "name": value}
-            tables[name + ".json"] = jdump([row])
+            tables[name + ".json"] = jdump(overrides.get(name, [row]))
         files = {name: hashlib.sha256(data).hexdigest() for name, data in tables.items()}
         revision = snapshot_id(files)
         folder = root / "snapshots" / revision
@@ -595,6 +597,41 @@ class GameMasterSyncTests(DataUpdateTestBase):
         updater.install(REV, update["master_revision"])
         self.assertFalse(updater.check()["update_available"])
         self.assertEqual(self.read_pointer()["active"]["revision"], REV)
+
+    def test_localized_master_reuses_only_verified_previous_ids(self):
+        from gkshot import native_mapping_builder
+
+        old_idols = self.bundled / "runtime/node/upstream" / JSON_DIR / "p_idols.json"
+        old_idols.parent.mkdir(parents=True, exist_ok=True)
+        old_idols.write_bytes(jdump(P_IDOLS))
+        snapshot, _ = self.publish_snapshot("localized", {
+            "ProduceCard": [{"id": "p_card-1", "name": "睡意", "upgradeCount": 0,
+                             "produceCardCustomizeIds": ["cus-1"], "libraryHidden": False}],
+            "ProduceItem": [{"id": "p_item-1", "name": "翻译道具"}],
+            "IdolCard": [{"id": "idol-1", "name": "翻译偶像卡", "characterId": "hski"}],
+            "Character": [{"id": "hski", "lastName": "花海", "firstName": "咲季"}],
+            "ProduceCardCustomize": [
+                {"id": "cus-1", "customizeCount": level, "produceCardGrowEffectIds": [],
+                 "description": "翻译效果", "producePoint": 100}
+                for level in (1, 2)
+            ],
+        })
+        files = source_files()
+        files[f"{JSON_DIR}/idols.json"] = jdump(CSV_ROWS["idols"])
+        with mock.patch.object(du, "build_native_mapping", native_mapping_builder.build):
+            self.updater(client=FakeClient(files), game_master=True).install(REV, snapshot)
+            root = resource_paths.resolve_paths(self.home)[0]
+            mapping = json.loads((root / "assets/native/mapping.json").read_bytes())
+            for kind in ("cards", "items", "idols", "customizations"):
+                self.assertEqual(mapping[kind], MAPPING[kind])
+            self.assertEqual(mapping["evidence"]["cards"]["p_card-1:0"]["basis"],
+                             "verified-previous-catalog")
+
+            files[f"{JSON_DIR}/skill_cards.json"] = jdump([dict(TABLES["skill_cards"][0], name="Different card")])
+            updater = self.updater(client=FakeClient(files), game_master=True)
+            with self.assertRaisesRegex(DataUpdateError, r"已映射卡片 p_card-1 不再可用"):
+                updater.install(REV2, snapshot)
+            self.assertEqual(self.read_pointer()["active"]["revision"], REV)
 
 
 class CsvOnlySourceTests(DataUpdateTestBase):

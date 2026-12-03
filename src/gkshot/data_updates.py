@@ -77,8 +77,7 @@ from gkshot import app_paths, resource_paths
 from gkshot.catalog import Catalog
 from gkshot.game_master import GameMasterError, GameMasterSnapshot
 from gkshot.models import Loadout
-from gkshot.native_mapping_builder import CARD_NAME_CORRECTIONS, build as build_native_mapping
-from gkshot.native_mapping_semantics import simulator_signature
+from gkshot.native_mapping_builder import build as build_native_mapping, verified_previous_mapping
 
 __all__ = [
     "DataUpdateError",
@@ -1307,6 +1306,7 @@ class DataUpdater:
                     catalog_root=stage / "assets" / "recognition",
                     sim_data=stage / "runtime" / "node" / "upstream" / Path(CATALOG_SOURCE_DIR),
                     game_master=snapshot,
+                    reference_root=self._mapping_source(),
                 )
             except (GameMasterError, KeyError, TypeError, ValueError) as error:
                 raise DataUpdateError(f"无法从游戏主数据生成映射：{error}") from error
@@ -1354,46 +1354,28 @@ class DataUpdater:
         _atomic_write_json(output / "mapping.json", mapping)
         return {"mapping": mapping, "correspondence": correspondence, "summary": summary}
 
-    def _retain_native_mapping(self, stage, revision):
+    def _mapping_source(self):
         pointer = self._read_pointer() or {}
-        source = self.bundled_root
         if (pointer.get("active") or {}).get("revision"):
-            source = resource_paths.resolve_paths(self.home)[0]
+            return resource_paths.resolve_paths(self.home)[0]
+        return self.bundled_root
+
+    def _retain_native_mapping(self, stage, revision):
+        source = self._mapping_source()
         mapping = _read_json(source / "assets" / "native" / "mapping.json")
-        old = Catalog(source / "assets" / "recognition")
         new = Catalog(stage / "assets" / "recognition")
-
-        def idols(root):
-            path = root / "runtime" / "node" / "upstream" / CATALOG_SOURCE_DIR / "p_idols.json"
-            return {row["id"]: row for row in _read_json(path)}
-
-        def identity(row, fields, effect=False):
-            if row is None:
-                return None
-            values = tuple(row.get(field) for field in fields)
-            if not effect:
-                return values
-            signature = simulator_signature(row)
-            if signature is None:
-                signature = tuple(row.get(field) for field in
-                                  ("effects", "actions", "conditions", "cost", "limit", "forceInitialHand"))
-            return (*values, signature)
-
-        def verify(ids, before, after, fields, *, effect=False, name_corrections=None):
-            for sim_id in set(ids):
-                previous = identity(before.get(sim_id), fields, effect)
-                current = identity(after.get(sim_id), fields, effect)
-                correction = (name_corrections or {}).get(sim_id)
-                if previous is not None and current is not None and correction == (previous[0], current[0]):
-                    previous = (current[0], *previous[1:])
-                if previous is None or previous != current:
+        idols = _read_json(stage / "runtime" / "node" / "upstream" / CATALOG_SOURCE_DIR / "p_idols.json")
+        previous = verified_previous_mapping(source, new, idols)
+        cards = {
+            (native_id, upgrade): sim_id
+            for native_id, variants in mapping["cards"].items()
+            for upgrade, sim_id in variants.items()
+        }
+        for kind, expected in (("cards", cards), ("items", mapping["items"]),
+                               ("idols", mapping["idols"]), ("customizations", mapping["customizations"])):
+            for key, sim_id in expected.items():
+                if previous[kind].get(key) != sim_id:
                     raise DataUpdateError(f"新目录中 ID {sim_id} 的身份或效果已变化，无法沿用旧映射。请进入游戏主界面导出主数据后重试。")
-
-        verify((sim_id for variants in mapping["cards"].values() for sim_id in variants.values()),
-               old.skill_cards, new.skill_cards, ("name", "upgraded"), name_corrections=CARD_NAME_CORRECTIONS)
-        verify(mapping["items"].values(), old.p_items, new.p_items, ("name", "upgraded", "mode"))
-        verify(mapping["idols"].values(), idols(source), idols(stage), ("title", "idolId"))
-        verify(mapping["customizations"].values(), old.customizations, new.customizations, ("name", "max"), effect=True)
         provenance = mapping["provenance"]
         provenance["retained_from_catalog_revision"] = provenance["catalog_revision"]
         provenance["catalog_revision"] = revision

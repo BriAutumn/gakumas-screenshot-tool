@@ -25,6 +25,8 @@ CARD_ALIASES = {'p_card-02-ido-3_165': '夢と現境界線',
 MISSING_PLUS = {'p_card-01-ido-1_058', 'p_card-02-ido-1_057'}
 # Confirmed against the same native IDs and upgrade levels in the live export.
 CARD_NAME_CORRECTIONS = {
+    242: ('ストレッチ談義', 'ストレッチ談議'),
+    243: ('ストレッチ談義+', 'ストレッチ談議+'),
     325: ('初めての場所', '初めての場所+'),
     327: ('初めてのご褒美', '初めてのご褒美+'),
     464: ('愛をこめて', '愛を込めて'),
@@ -45,7 +47,54 @@ def write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
 
-def build(source, cache, output, catalog_root=None, sim_data=None, *, game_master=None):
+def verified_previous_mapping(root, catalog, sim_idols):
+    """Keep simulator IDs whose identity still agrees with the previous catalog."""
+    previous = {kind: {} for kind in ('cards', 'items', 'idols', 'customizations')}
+    if root is None or not (root / 'assets/native/mapping.json').is_file():
+        return previous
+    mapping = read(root / 'assets/native/mapping.json')
+    old = Catalog(root / 'assets/recognition')
+    old_idols = read(root / 'runtime/node/upstream/packages/gakumas-data/json/p_idols.json')
+
+    def same_row(before, after, fields, *, correction=None):
+        if before is None or after is None:
+            return False
+        name, *other_fields = fields
+        left, right = before.get(name), after.get(name)
+        names_match = (
+            (left, right) == correction
+            or (isinstance(left, str) and isinstance(right, str) and norm(left) == norm(right))
+        )
+        return names_match and all(before.get(key) == after.get(key) for key in other_fields)
+
+    for native_id, variants in mapping['cards'].items():
+        for upgrade, sid in variants.items():
+            if same_row(old.skill_cards.get(sid), catalog.skill_cards.get(sid),
+                        ('name', 'upgraded', 'type', 'sourceType', 'pIdolId'),
+                        correction=CARD_NAME_CORRECTIONS.get(sid)):
+                previous['cards'][native_id, upgrade] = sid
+    for native_id, sid in mapping['items'].items():
+        if same_row(old.p_items.get(sid), catalog.p_items.get(sid), ('name', 'upgraded', 'mode')):
+            previous['items'][native_id] = sid
+    old_idols_by_id = {row['id']: row for row in old_idols}
+    new_idols_by_id = {row['id']: row for row in sim_idols}
+    for native_id, sid in mapping['idols'].items():
+        if same_row(old_idols_by_id.get(sid), new_idols_by_id.get(sid), ('title', 'idolId')):
+            previous['idols'][native_id] = sid
+    effect_fields = ('name', 'max', 'effects', 'actions', 'conditions', 'cost', 'limit', 'forceInitialHand')
+    for native_id, sid in mapping['customizations'].items():
+        before, after = old.customizations.get(sid), catalog.customizations.get(sid)
+        if before is None or after is None or before.get('max') != after.get('max'):
+            continue
+        signature = simulator_signature(before)
+        if signature == simulator_signature(after) and (
+            signature is not None or same_row(before, after, effect_fields)
+        ):
+            previous['customizations'][native_id] = sid
+    return previous
+
+
+def build(source, cache, output, catalog_root=None, sim_data=None, *, game_master=None, reference_root=None):
     catalog = Catalog(catalog_root) if catalog_root else Catalog()
     hashes = {}
     def table(name):
@@ -68,6 +117,7 @@ def build(source, cache, output, catalog_root=None, sim_data=None, *, game_maste
     triggers = {r['id']: r for r in table('ProduceExamTrigger')}
     sim_data = sim_data or RUNTIME_ROOT / 'upstream/packages/gakumas-data/json'
     sim_idols = read(sim_data / 'p_idols.json')
+    previous = verified_previous_mapping(reference_root, catalog, sim_idols)
     character_ids = dict(CHARACTERS)
     if game_master is not None or (source / 'Character.yaml').is_file():
         sim_characters = collections.defaultdict(list)
@@ -99,19 +149,23 @@ def build(source, cache, output, catalog_root=None, sim_data=None, *, game_maste
                 matches = [s for s in names[norm(lookup)]
                            if s['upgraded'] == (card['upgradeCount'] > 0)]
                 basis = 'reviewed-spelling-alias'
-        sid = matches[0]['id'] if len(matches) == 1 else None
-        key = card['id'] + ':' + str(card['upgradeCount'])
+        native_id, upgrade = card['id'], str(card['upgradeCount'])
+        sid = matches[0]['id'] if len(matches) == 1 else previous['cards'].get((native_id, upgrade))
+        if sid is not None and len(matches) != 1:
+            basis = 'verified-previous-catalog'
+        matched = catalog.skill_cards.get(sid)
+        key = native_id + ':' + upgrade
         if sid is not None:
-            mapping['cards'].setdefault(card['id'], {})[str(card['upgradeCount'])] = sid
-            pairs.append((card, matches[0]))
+            mapping['cards'].setdefault(native_id, {})[upgrade] = sid
+            pairs.append((card, matched))
         evidence['cards'][key] = {'basis': basis, 'sim_id': sid}
         inventory['cards'].append({'native_id': card['id'], 'upgrade': card['upgradeCount'],
             'native_name': name, 'sim_id': sid,
-            'sim_name': matches[0]['name'] if sid else None,
+            'sim_name': matched['name'] if matched else None,
             'status': 'identity-matched' if sid else
                       'unsupported-upgrade-level' if card['upgradeCount'] > 1 else 'identity-unresolved',
             'basis': basis, 'native_options': card['produceCardCustomizeIds'],
-            'sim_options': matches[0]['availableCustomizations'] if sid else None,
+            'sim_options': matched['availableCustomizations'] if matched else None,
             'native_hidden': card['libraryHidden']})
 
     item_names = collections.defaultdict(list)
@@ -121,21 +175,26 @@ def build(source, cache, output, catalog_root=None, sim_data=None, *, game_maste
     for item in items:
         ms = [s for s in item_names[norm(item['name'])]
               if s['upgraded'] == (item['id'].split('-')[-1] == '1')]
-        sid = ms[0]['id'] if len(ms) == 1 else None
+        sid = ms[0]['id'] if len(ms) == 1 else previous['items'].get(item['id'])
         if sid:
             mapping['items'][item['id']] = sid
         inventory['items'].append({'native_id': item['id'], 'native_name': item['name'],
-            'sim_id': sid, 'status': 'identity-matched' if sid else 'outside-stage-or-unresolved'})
+            'sim_id': sid, 'status': 'identity-matched' if sid else 'outside-stage-or-unresolved',
+            'basis': 'verified-previous-catalog' if sid and len(ms) != 1 else 'normalized-name-and-upgrade'})
 
+    idols_by_sim_id = {row['id']: row for row in sim_idols}
     for idol in idols:
         ms = [s for s in sim_idols if s['idolId'] == character_ids.get(idol['characterId'])
               and norm(s['title']) == norm(idol['name'])]
-        sid = ms[0]['id'] if len(ms) == 1 else None
+        sid = ms[0]['id'] if len(ms) == 1 else previous['idols'].get(idol['id'])
+        if sid and len(ms) != 1 and idols_by_sim_id[sid]['idolId'] != character_ids.get(idol['characterId']):
+            sid = None
         if sid:
             mapping['idols'][idol['id']] = sid
         inventory['idols'].append({'native_id': idol['id'], 'native_name': idol['name'],
             'character': idol['characterId'], 'sim_id': sid,
-            'status': 'identity-matched' if sid else 'identity-unresolved'})
+            'status': 'identity-matched' if sid else 'identity-unresolved',
+            'basis': 'verified-previous-catalog' if sid and len(ms) != 1 else 'normalized-title-and-character'})
 
     groups = collections.defaultdict(list)
     for row in customs:
@@ -195,6 +254,11 @@ def build(source, cache, output, catalog_root=None, sim_data=None, *, game_maste
         if sid is None and signature is None and uses and len(inferred) == 1:
             sid = next(iter(inferred))
             basis = 'card-options-inferred-needs-effect-review'
+        prior_sid = previous['customizations'].get(cid)
+        if (sid is None and prior_sid is not None
+                and (signature is None or signature == simulator_signature(catalog.customizations[prior_sid]))):
+            sid = prior_sid
+            basis = 'verified-previous-catalog'
         if sid is not None:
             mapping['customizations'][cid] = sid
         record = {'native_id': cid, 'sim_id': sid, 'basis': basis,
